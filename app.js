@@ -1,8 +1,9 @@
 'use strict';
 /* Mein Haushaltsbuch – alle Daten bleiben auf diesem Gerät (localStorage). */
 
-const SCHLUESSEL = 'haushaltsbuch.daten.v1';
-const APP_VERSION = 'Version 4';
+const SCHLUESSEL = 'haushaltsbuch.daten.v2';
+const SCHLUESSEL_ALT = 'haushaltsbuch.daten.v1'; /* wird beim ersten Start übernommen, bleibt als Reserve liegen */
+const APP_VERSION = 'Version 5';
 const KATS = [
   { n: 'Lebensmittel', e: '🛒', f: '#2e7d32' },
   { n: 'Getränke', e: '🥤', f: '#00838f' },
@@ -15,7 +16,7 @@ const KATS = [
 ];
 const MONATE = ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'];
 const MON_KURZ = ['Jan', 'Feb', 'Mär', 'Apr', 'Mai', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dez'];
-const TITEL = { eintrag: 'Neuer Eintrag', monat: 'Monatsübersicht', verlauf: 'Verlauf & Inflation', budget: 'Monatsbudget', mehr: 'Mehr' };
+const TITEL = { eintrag: 'Neuer Eintrag', monat: 'Monatsübersicht', verlauf: 'Verlauf & Inflation', budget: 'Monatsbudget', mehr: 'Mehr', fix: 'Feste Posten', fixform: 'Fester Posten' };
 
 /* ---------- Hilfsfunktionen ---------- */
 const fmtEur = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
@@ -63,11 +64,38 @@ function pctSpan(p) {
 
 /* ---------- Daten ---------- */
 function laden() {
-  try {
-    const r = JSON.parse(localStorage.getItem(SCHLUESSEL));
-    if (r && Array.isArray(r.eintraege)) return { eintraege: r.eintraege, budgets: budgetsUmwandeln(r.budgets) };
-  } catch (e) { /* leer starten */ }
-  return { eintraege: [], budgets: {} };
+  for (const k of [SCHLUESSEL, SCHLUESSEL_ALT]) {
+    try {
+      const r = JSON.parse(localStorage.getItem(k));
+      if (r && Array.isArray(r.eintraege)) return { eintraege: r.eintraege, budgets: budgetsUmwandeln(r.budgets), fix: fixBereinigen(r.fix) };
+    } catch (e) { /* nächsten Schlüssel versuchen */ }
+  }
+  return { eintraege: [], budgets: {}, fix: [] };
+}
+/* Feste Posten: [{id, typ, name, kategorie, tag, rhythmus (1|3|12), staffeln:[{ab,betrag}], ende:null|'JJJJ-MM', gebucht:['JJJJ-MM']}] */
+function fixBereinigen(liste) {
+  if (!Array.isArray(liste)) return [];
+  const MM = /^\d{4}-\d{2}$/;
+  const aus = [];
+  liste.forEach((f) => {
+    if (!f || typeof f.id !== 'string' || !/^[\w-]+$/.test(f.id) || (f.typ !== 'einnahme' && f.typ !== 'ausgabe')) return;
+    const st = Array.isArray(f.staffeln)
+      ? f.staffeln.filter((x) => x && typeof x.ab === 'string' && MM.test(x.ab) && Number.isInteger(x.betrag) && x.betrag > 0)
+        .map((x) => ({ ab: x.ab, betrag: x.betrag })).sort((p, q) => p.ab.localeCompare(q.ab))
+      : [];
+    if (!st.length) return;
+    aus.push({
+      id: f.id, typ: f.typ,
+      name: typeof f.name === 'string' && f.name.trim() ? f.name.slice(0, 60) : 'Ohne Namen',
+      kategorie: f.typ === 'einnahme' ? 'Einnahme' : (katInfo(f.kategorie) ? f.kategorie : 'Sonstiges'),
+      tag: Number.isInteger(f.tag) && f.tag >= 1 && f.tag <= 31 ? f.tag : 1,
+      rhythmus: [1, 3, 12].includes(f.rhythmus) ? f.rhythmus : 1,
+      staffeln: st,
+      ende: typeof f.ende === 'string' && MM.test(f.ende) ? f.ende : null,
+      gebucht: Array.isArray(f.gebucht) ? f.gebucht.filter((x) => typeof x === 'string' && MM.test(x)) : []
+    });
+  });
+  return aus;
 }
 /* Budgets: je Kategorie eine Liste [{ab:'JJJJ-MM', betrag:Cent}]. Altes Format (eine Zahl) gilt für alle Monate. */
 function budgetsUmwandeln(b) {
@@ -106,12 +134,51 @@ const summeMonat = (typ, m, kat) => daten.eintraege
 const ausgaben = (m, kat) => summeMonat('ausgabe', m, kat);
 const einnahmen = (m) => summeMonat('einnahme', m);
 
+/* ---------- Feste Posten: Berechnung und automatisches Buchen ---------- */
+const RH_KURZ = { 1: 'Monatlich', 3: 'Vierteljährlich', 12: 'Jährlich' };
+const monatsDiff = (a, b) => { const [y1, m1] = a.split('-').map(Number), [y2, m2] = b.split('-').map(Number); return (y2 - y1) * 12 + (m2 - m1); };
+function staffelBetrag(staffeln, m) { let b = 0; staffeln.forEach((s) => { if (s.ab <= m) b = s.betrag; }); return b; }
+const fixBetrag = (f, m) => staffelBetrag(f.staffeln, m);
+function fixFaellig(f, m) {
+  const start = f.staffeln[0].ab;
+  if (m < start || (f.ende && m > f.ende)) return false;
+  return monatsDiff(start, m) % f.rhythmus === 0;
+}
+function fixDatum(f, m) {
+  const [y, mo] = m.split('-').map(Number);
+  return m + '-' + zweistellig(Math.min(f.tag, new Date(y, mo, 0).getDate()));
+}
+function fixOffeneMonate(f) {
+  const liste = [];
+  for (let m = f.staffeln[0].ab; m <= aktMonat(); m = monatVerschieben(m, 1)) if (fixFaellig(f, m) && !f.gebucht.includes(m)) liste.push(m);
+  return liste;
+}
+/* Trägt alle fälligen Buchungen bis heute ein. Jeder Monat nur einmal (auch wenn die Buchung später gelöscht wird). */
+function fixBuchen() {
+  let n = 0;
+  daten.fix.forEach((f) => {
+    fixOffeneMonate(f).forEach((m) => {
+      f.gebucht.push(m);
+      const id = 'fx' + f.id + '_' + m;
+      if (daten.eintraege.some((e) => e.id === id)) return;
+      daten.eintraege.push({ id, typ: f.typ, betrag: fixBetrag(f, m), datum: fixDatum(f, m), kategorie: f.kategorie, notiz: f.name, fix: f.id });
+      n++;
+    });
+  });
+  return n;
+}
+function fixMeldung(n) { return n === 1 ? '1 feste Buchung eingetragen 🔁' : n + ' feste Buchungen eingetragen 🔁'; }
+
 /* ---------- Zustand ---------- */
 let ansicht = 'eintrag';
 let monat = aktMonat();
 let verlaufKat = 'Alle';
 const neuesFormular = (typ) => ({ id: null, typ: typ || 'ausgabe', betrag: '', datum: heute(), kategorie: 'Lebensmittel', notiz: '' });
 let form = neuesFormular();
+const neuesFixFormular = () => ({ id: null, typ: 'einnahme', name: '', betrag: '', kategorie: 'Wohnen', tag: '1', rhythmus: 1,
+  ab: aktMonat(), neuBetrag: '', neuAb: aktMonat(), ende: aktMonat() });
+let fixForm = neuesFixFormular();
+const fixSuchen = (id) => daten.fix.find((f) => f.id === id);
 
 /* ---------- Meldungen ---------- */
 let meldungsTimer = null;
@@ -159,12 +226,13 @@ function viewEintrag() {
   const letzte = daten.eintraege.slice().sort((a, b) => b.datum.localeCompare(a.datum) || b.id.localeCompare(a.id)).slice(0, 15);
   const liste = letzte.map((e) => {
     const k = katInfo(e.kategorie);
-    const name = e.typ === 'einnahme' ? '💰 Einnahme' : (k ? k.e + ' ' : '') + esc(e.kategorie);
+    const name = (e.fix ? '🔁 ' : '') + (e.typ === 'einnahme' ? '💰 Einnahme' : (k ? k.e + ' ' : '') + esc(e.kategorie));
     const note = e.notiz ? ' · ' + esc(e.notiz) : '';
     return `<button data-a="bearbeiten" data-id="${esc(e.id)}"><span class="l">${datumDE(e.datum)}<br>${name}${note}</span><span class="r ${e.typ === 'einnahme' ? 'plus' : 'minus'}">${e.typ === 'einnahme' ? '+' : '−'}${eur(e.betrag)}</span></button>`;
   }).join('');
   return `
     ${bearb ? '<div class="warn gelb">✏️ Du änderst gerade einen Eintrag.</div>' : warnHTML(aktMonat())}
+    ${bearb && (daten.eintraege.find((x) => x.id === form.id) || {}).fix ? '<p class="info">🔁 Das ist eine feste Buchung. Änderst du sie hier, gilt die Änderung nur für diesen einen Eintrag. Den Betrag für alle kommenden Monate änderst du unter Mehr → Feste Posten.</p>' : ''}
     <div class="zwei">
       <button data-a="typ" data-w="ausgabe" class="${form.typ === 'ausgabe' ? 'an' : ''}">➖ Ausgabe</button>
       <button data-a="typ" data-w="einnahme" class="${form.typ === 'einnahme' ? 'an' : ''}">➕ Einnahme</button>
@@ -291,8 +359,111 @@ function budgetZeileInnen(kat) {
   return `${balkenHTML(st)}<div class="status ${st.stufe}">${esc(st.text)}</div>`;
 }
 
+/* ---------- Feste Posten: Ansichten ---------- */
+function fixStatus(f) {
+  const jetzt = aktMonat();
+  if (f.staffeln[0].ab > jetzt) return '⏳ Beginnt im ' + monatsname(f.staffeln[0].ab);
+  if (f.ende && f.ende < jetzt) return '⏹ Beendet, letzte Buchung im ' + monatsname(f.ende);
+  if (f.ende) return '✓ Läuft, letzte Buchung im ' + monatsname(f.ende);
+  return '✓ Läuft';
+}
+function fixMonateText(rh, ab) {
+  if (rh === 1) return 'Gebucht wird jeden Monat.';
+  const mo = Number(ab.slice(5)), liste = [];
+  for (let i = 0; i < 12 / rh; i++) liste.push(MONATE[(mo - 1 + i * rh) % 12]);
+  return 'Gebucht wird im ' + liste.join(', ') + '.';
+}
+function monatsWahl(key) {
+  const [j, mo] = fixForm[key].split('-');
+  const jetzt = new Date().getFullYear(), jahre = [];
+  for (let y = jetzt - 8; y <= jetzt + 3; y++) jahre.push(y);
+  return `<div class="zwei">
+    <select data-fm="${key}" data-t="m" aria-label="Monat">${MONATE.map((n, i) => `<option value="${zweistellig(i + 1)}"${zweistellig(i + 1) === mo ? ' selected' : ''}>${n}</option>`).join('')}</select>
+    <select data-fm="${key}" data-t="j" aria-label="Jahr">${jahre.map((y) => `<option${String(y) === j ? ' selected' : ''}>${y}</option>`).join('')}</select>
+  </div>`;
+}
+function fixKarte(f) {
+  const plus = f.typ === 'einnahme';
+  const k = katInfo(f.kategorie);
+  const betrag = fixBetrag(f, aktMonat()) || f.staffeln[0].betrag;
+  return `<div class="karte">
+    <div class="kopf"><b>🔁 ${esc(f.name)}</b><span class="${plus ? 'plus' : 'minus'}">${plus ? '+' : '−'}${eur(betrag)}</span></div>
+    <div class="klein">${RH_KURZ[f.rhythmus]}, am ${f.tag}. des Monats${k ? ' · ' + k.e + ' ' + esc(k.n) : ''}</div>
+    <div class="klein"><b>${esc(fixStatus(f))}</b></div>
+    <button class="zweit" data-a="fixOeffnen" data-id="${esc(f.id)}">✏️ Ansehen oder ändern</button>
+  </div>`;
+}
+function viewFix() {
+  const ein = daten.fix.filter((f) => f.typ === 'einnahme'), aus = daten.fix.filter((f) => f.typ === 'ausgabe');
+  return `
+    <p class="info">Hier legst du Beträge an, die immer wiederkommen, z. B. Rente, Gehalt, Miete oder Strom. Sie werden von selbst eingetragen, ohne dass du jeden Monat daran denken musst. In der Liste „Zuletzt eingetragen“ erkennst du sie am Zeichen 🔁.</p>
+    <button class="haupt" data-a="fixNeu">➕ Neuen festen Posten anlegen</button>
+    <h2>Feste Einnahmen</h2>
+    ${ein.length ? ein.map(fixKarte).join('') : '<p class="info">Noch keine festen Einnahmen.</p>'}
+    <h2>Feste Ausgaben</h2>
+    ${aus.length ? aus.map(fixKarte).join('') : '<p class="info">Noch keine festen Ausgaben.</p>'}`;
+}
+function viewFixForm() {
+  const f = fixForm.id ? fixSuchen(fixForm.id) : null;
+  if (fixForm.id && !f) return '<p class="info">Dieser Posten ist nicht mehr da.</p><button class="zweit" data-a="nav" data-w="fix">‹ Zurück zur Liste</button>';
+  const neu = !f;
+  const katTeil = fixForm.typ === 'ausgabe' ? `
+    <div class="beschriftung">Kategorie</div>
+    <div class="raster">${KATS.map((k) => `<button data-a="fixKat" data-w="${k.n}" class="${fixForm.kategorie === k.n ? 'an' : ''}">${k.e} ${k.n}</button>`).join('')}</div>` : '';
+  const kopf = `
+    ${neu ? `<div class="zwei">
+      <button data-a="fixTyp" data-w="einnahme" class="${fixForm.typ === 'einnahme' ? 'an' : ''}">➕ Einnahme</button>
+      <button data-a="fixTyp" data-w="ausgabe" class="${fixForm.typ === 'ausgabe' ? 'an' : ''}">➖ Ausgabe</button>
+    </div>` : `<p class="info">${f.typ === 'einnahme' ? '➕ Feste Einnahme' : '➖ Feste Ausgabe'} · ${RH_KURZ[f.rhythmus]}</p>`}
+    <label for="f_name">Name</label>
+    <input id="f_name" maxlength="60" autocomplete="off" placeholder="z. B. Rente oder Miete" value="${esc(fixForm.name)}">
+    ${katTeil}
+    <label for="f_tag">An welchem Tag im Monat? (1 bis 31)</label>
+    <input id="f_tag" inputmode="numeric" autocomplete="off" placeholder="z. B. 3" value="${esc(fixForm.tag)}">
+    <p class="info">Hat ein Monat weniger Tage, wird der letzte Tag des Monats genommen.</p>`;
+  if (neu) {
+    return `<button class="zweit" data-a="nav" data-w="fix">‹ Zurück zur Liste</button>
+      ${kopf}
+      <label for="f_betrag">Betrag in Euro</label>
+      <input id="f_betrag" inputmode="decimal" autocomplete="off" placeholder="z. B. 1.250,00" value="${esc(fixForm.betrag)}">
+      <div class="beschriftung">Wie oft?</div>
+      <div class="raster">${[1, 3, 12].map((r) => `<button data-a="fixRh" data-w="${r}" class="${fixForm.rhythmus === r ? 'an' : ''}">${RH_KURZ[r]}</button>`).join('')}</div>
+      <div class="beschriftung">Ab welchem Monat?</div>
+      ${monatsWahl('ab')}
+      <p class="info">${fixMonateText(fixForm.rhythmus, fixForm.ab)} Liegt der Monat in der Vergangenheit, werden die Buchungen bis heute nachgetragen.</p>
+      <button class="haupt" data-a="fixAnlegen">Festen Posten anlegen</button>`;
+  }
+  const verlauf = f.staffeln.map((s) => `<tr><td>ab ${esc(monatsname(s.ab))}</td><td>${eur(s.betrag)}</td></tr>`).join('');
+  return `<button class="zweit" data-a="nav" data-w="fix">‹ Zurück zur Liste</button>
+    <div class="karte"><b>${esc(fixStatus(f))}</b><div class="klein">${esc(fixMonateText(f.rhythmus, f.staffeln[0].ab))}</div></div>
+    ${kopf}
+    <p class="info">Name, Kategorie und Tag gelten für Buchungen, die noch nicht eingetragen sind.</p>
+    <button class="haupt" data-a="fixAendern">Änderungen speichern</button>
+    <h2>Betrag ändern</h2>
+    <div class="karte"><table><tr><th>Gilt</th><th>Betrag</th></tr>${verlauf}</table></div>
+    <p class="info">Zum Beispiel, wenn sich die Rente erhöht. Frühere Monate bleiben so, wie sie sind.</p>
+    <label for="f_neu">Neuer Betrag in Euro</label>
+    <input id="f_neu" inputmode="decimal" autocomplete="off" placeholder="z. B. 1.300,00" value="${esc(fixForm.neuBetrag)}">
+    <div class="beschriftung">Gilt ab diesem Monat</div>
+    ${monatsWahl('neuAb')}
+    <button class="zweit" data-a="fixBetragNeu">Neuen Betrag speichern</button>
+    <h2>Beenden</h2>
+    ${f.ende ? `<p class="info">Dieser Posten wird nach ${esc(monatsname(f.ende))} nicht mehr gebucht. Bereits eingetragene Buchungen bleiben.</p>
+      <button class="zweit" data-a="fixFortsetzen">▶ Wieder aufnehmen</button>` : `
+      <p class="info">Wenn der Posten wegfällt: Wähle den Monat der letzten Buchung. Danach wird nichts mehr eingetragen. Bereits eingetragene Buchungen bleiben.</p>
+      <div class="beschriftung">Letzte Buchung in diesem Monat</div>
+      ${monatsWahl('ende')}
+      <button class="zweit" data-a="fixBeenden">⏹ Posten beenden</button>`}
+    <h2>Löschen</h2>
+    <p class="info">Löscht nur den festen Posten. Bereits eingetragene Buchungen bleiben im Haushaltsbuch.</p>
+    <button class="gefahr" data-a="fixLoeschen">🗑 Festen Posten löschen</button>`;
+}
+
 function viewMehr() {
   return `
+    <h2>Feste Buchungen</h2>
+    <p class="info">Rente, Gehalt, Miete, Strom … Beträge, die regelmäßig kommen, werden von selbst eingetragen.</p>
+    <button class="zweit" data-a="nav" data-w="fix">🔁 Feste Posten verwalten</button>
     <h2>Als Tabelle speichern</h2>
     <p class="info">Die Datei lässt sich in LibreOffice, Excel und ähnlichen Programmen öffnen.</p>
     <button class="zweit" data-a="csvEintraege">📄 Alle Einträge (Tabelle)</button>
@@ -303,7 +474,7 @@ function viewMehr() {
     <label class="knopf" for="datei">📂 Sicherung einspielen (ersetzt alles)</label>
     <input id="datei" type="file" accept=".json,application/json" style="position:absolute;left:-9999px" tabindex="-1">
     <h2>Mit dem anderen Handy abgleichen</h2>
-    <p class="info">1. Auf beiden Handys „Sicherung speichern“ und die Datei dem anderen schicken. 2. Die erhaltene Datei hier „Zusammenführen“. Es kommen nur neue Einträge dazu, nichts wird ersetzt oder gelöscht. Änderungen und gelöschte Einträge werden nicht übertragen.</p>
+    <p class="info">1. Auf beiden Handys „Sicherung speichern“ und die Datei dem anderen schicken. 2. Die erhaltene Datei hier „Zusammenführen“. Es kommen nur neue Einträge dazu, nichts wird ersetzt oder gelöscht. Auch feste Posten, die es auf dem anderen Handy neu gibt, kommen dazu. Lege feste Posten deshalb am besten nur auf einem Handy an, sonst stehen sie doppelt da. Änderungen und gelöschte Einträge werden nicht übertragen.</p>
     <label class="knopf" for="datei2">🔗 Zusammenführen (Datei vom anderen Handy)</label>
     <input id="datei2" type="file" accept=".json,application/json" style="position:absolute;left:-9999px" tabindex="-1">
     <h2>Über diese App</h2>
@@ -313,13 +484,13 @@ function viewMehr() {
     </div>`;
 }
 
-const ANSICHTEN = { eintrag: viewEintrag, monat: viewMonat, verlauf: viewVerlauf, budget: viewBudget, mehr: viewMehr };
+const ANSICHTEN = { eintrag: viewEintrag, monat: viewMonat, verlauf: viewVerlauf, budget: viewBudget, mehr: viewMehr, fix: viewFix, fixform: viewFixForm };
 
 function render(nachOben) {
   document.getElementById('titel').textContent = ansicht === 'eintrag' && form.id !== null ? 'Eintrag ändern' : TITEL[ansicht];
   document.getElementById('inhalt').innerHTML = ANSICHTEN[ansicht]();
   document.querySelectorAll('#leiste button').forEach((b) => {
-    if (b.dataset.w === ansicht) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+    if (b.dataset.w === (ansicht === 'fix' || ansicht === 'fixform' ? 'mehr' : ansicht)) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
   if (nachOben) window.scrollTo(0, 0);
 }
@@ -372,9 +543,13 @@ async function dateiAusgeben(name, text, typ, mitBom) {
 function eintraegeBereinigen(liste) {
   return liste.filter((e) => e && (e.typ === 'ausgabe' || e.typ === 'einnahme') && Number.isInteger(e.betrag) && e.betrag > 0
     && typeof e.datum === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(e.datum) && typeof e.id === 'string')
-    .map((e) => ({ id: e.id, typ: e.typ, betrag: e.betrag, datum: e.datum,
-      kategorie: e.typ === 'einnahme' ? 'Einnahme' : (katInfo(e.kategorie) ? e.kategorie : 'Sonstiges'),
-      notiz: typeof e.notiz === 'string' ? e.notiz.slice(0, 200) : '' }));
+    .map((e) => {
+      const r = { id: e.id, typ: e.typ, betrag: e.betrag, datum: e.datum,
+        kategorie: e.typ === 'einnahme' ? 'Einnahme' : (katInfo(e.kategorie) ? e.kategorie : 'Sonstiges'),
+        notiz: typeof e.notiz === 'string' ? e.notiz.slice(0, 200) : '' };
+      if (typeof e.fix === 'string') r.fix = e.fix;
+      return r;
+    });
 }
 
 /* Zusammenführen: nur Einträge mit unbekannter Nummer kommen dazu. Nichts wird ersetzt oder gelöscht. */
@@ -386,10 +561,15 @@ function zusammenfuehren(text) {
   const neu = [];
   gut.forEach((e) => { if (!bekannt.has(e.id)) { bekannt.add(e.id); neu.push(e); } });
   const schon = gut.length - neu.length;
-  if (!neu.length) { meldung(`Nichts Neues: alle ${gut.length} Einträge aus der Datei sind schon da.`, false, 7); return; }
-  if (!confirm(`In der Datei sind ${neu.length} neue Einträge und ${schon} schon vorhandene. Die neuen jetzt hinzufügen? Deine bisherigen Einträge bleiben unverändert.`)) return;
+  const bekanntFix = new Set(daten.fix.map((f) => f.id));
+  const neuFix = fixBereinigen(j.fix).filter((f) => !bekanntFix.has(f.id));
+  if (!neu.length && !neuFix.length) { meldung(`Nichts Neues: alle ${gut.length} Einträge aus der Datei sind schon da.`, false, 7); return; }
+  const fixText = neuFix.length ? ` Dazu ${neuFix.length} neue feste Posten.` : '';
+  if (!confirm(`In der Datei sind ${neu.length} neue Einträge und ${schon} schon vorhandene.${fixText} Die neuen jetzt hinzufügen? Deine bisherigen Einträge bleiben unverändert.`)) return;
   daten.eintraege = daten.eintraege.concat(neu);
-  if (speichern()) { render(); meldung(`${neu.length} Einträge hinzugefügt ✓`, false, 6); }
+  daten.fix = daten.fix.concat(neuFix);
+  const n = fixBuchen();
+  if (speichern()) { render(); meldung(`${neu.length} ${neu.length === 1 ? 'Eintrag' : 'Einträge'}${neuFix.length ? ' und ' + neuFix.length + ' feste Posten' : ''} hinzugefügt ✓${n ? ' ' + fixMeldung(n) : ''}`, false, 7); }
 }
 
 function sicherungEinspielen(text) {
@@ -398,7 +578,8 @@ function sicherungEinspielen(text) {
   const gut = eintraegeBereinigen(j.eintraege);
   const budgets = budgetsUmwandeln(j.budgets);
   if (!confirm(`Die Sicherung enthält ${gut.length} Einträge. Deine jetzigen Daten werden dadurch ersetzt. Wirklich einspielen?`)) return;
-  daten = { eintraege: gut, budgets };
+  daten = { eintraege: gut, budgets, fix: fixBereinigen(j.fix) };
+  fixBuchen();
   if (speichern()) { render(); meldung('Sicherung eingespielt ✓'); }
 }
 
@@ -428,6 +609,24 @@ document.addEventListener('click', (ev) => {
       }
       break;
     case 'speichern': eintragSpeichern(); break;
+    case 'fixNeu': fixForm = neuesFixFormular(); ansicht = 'fixform'; render(true); break;
+    case 'fixOeffnen': {
+      const f = fixSuchen(t.dataset.id);
+      if (!f) break;
+      const start = f.staffeln[0].ab, jetzt = aktMonat() > start ? aktMonat() : start;
+      fixForm = { id: f.id, typ: f.typ, name: f.name, betrag: '', kategorie: f.kategorie === 'Einnahme' ? 'Wohnen' : f.kategorie, tag: String(f.tag),
+        rhythmus: f.rhythmus, ab: start, neuBetrag: '', neuAb: jetzt, ende: jetzt };
+      ansicht = 'fixform'; render(true); break;
+    }
+    case 'fixTyp': fixForm.typ = w; render(); break;
+    case 'fixKat': fixForm.kategorie = w; render(); break;
+    case 'fixRh': fixForm.rhythmus = Number(w); render(); break;
+    case 'fixAnlegen': fixAnlegen(); break;
+    case 'fixAendern': fixAendern(); break;
+    case 'fixBetragNeu': fixBetragNeu(); break;
+    case 'fixBeenden': fixBeenden(); break;
+    case 'fixFortsetzen': fixFortsetzen(); break;
+    case 'fixLoeschen': fixLoeschen(); break;
     case 'csvEintraege': dateiAusgeben(heute() + '_Haushaltsbuch-Eintraege_v1.csv', csvEintraege(), 'text/csv', true); break;
     case 'csvMonate': dateiAusgeben(heute() + '_Haushaltsbuch-Monate_v1.csv', csvMonate(), 'text/csv', true); break;
     case 'sicherung': dateiAusgeben(heute() + '_Haushaltsbuch-Sicherung_v1.json', JSON.stringify(daten), 'application/json', false); break;
@@ -462,9 +661,89 @@ function eintragSpeichern() {
   meldung('Gespeichert ✓' + zusatz, false, zusatz ? 8 : 4);
 }
 
+/* ---------- Feste Posten: Aktionen ---------- */
+function fixPruefen() {
+  const name = fixForm.name.trim();
+  if (!name) { meldung('Bitte einen Namen eingeben, z. B. Rente.', true); document.getElementById('f_name').focus(); return null; }
+  const tag = /^\d{1,2}$/.test(fixForm.tag.trim()) ? Number(fixForm.tag.trim()) : 0;
+  if (tag < 1 || tag > 31) { meldung('Bitte einen Tag zwischen 1 und 31 eingeben.', true); document.getElementById('f_tag').focus(); return null; }
+  return { name, tag };
+}
+function fixAnlegen() {
+  const p = fixPruefen();
+  if (!p) return;
+  const c = parseBetrag(fixForm.betrag);
+  if (c === null || c <= 0) { meldung('Bitte einen Betrag eingeben, z. B. 1.250,00', true); document.getElementById('f_betrag').focus(); return; }
+  const f = {
+    id: 'x' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    typ: fixForm.typ, name: p.name, kategorie: fixForm.typ === 'ausgabe' ? fixForm.kategorie : 'Einnahme',
+    tag: p.tag, rhythmus: fixForm.rhythmus, staffeln: [{ ab: fixForm.ab, betrag: c }], ende: null, gebucht: []
+  };
+  const offen = fixOffeneMonate(f).length;
+  if (offen > 1 && !confirm(`Der Beginn liegt in der Vergangenheit. Es werden jetzt ${offen} Buchungen auf einmal eingetragen. Einverstanden?`)) return;
+  daten.fix.push(f);
+  const n = fixBuchen();
+  if (!speichern()) return;
+  ansicht = 'fix'; render(true);
+  meldung('Fester Posten angelegt ✓' + (n ? ' ' + fixMeldung(n) : ''), false, 7);
+}
+function fixAendern() {
+  const f = fixSuchen(fixForm.id);
+  const p = f && fixPruefen();
+  if (!p) return;
+  f.name = p.name; f.tag = p.tag;
+  if (f.typ === 'ausgabe') f.kategorie = fixForm.kategorie;
+  if (speichern()) { render(); meldung('Gespeichert ✓ Gilt für Buchungen, die noch kommen.'); }
+}
+function fixBetragNeu() {
+  const f = fixSuchen(fixForm.id);
+  if (!f) return;
+  const c = parseBetrag(fixForm.neuBetrag);
+  if (c === null || c <= 0) { meldung('Bitte den neuen Betrag eingeben, z. B. 1.300,00', true); document.getElementById('f_neu').focus(); return; }
+  const ab = fixForm.neuAb;
+  if (ab < f.staffeln[0].ab) { meldung('Der neue Betrag kann nicht vor dem Beginn (' + monatsname(f.staffeln[0].ab) + ') gelten.', true); return; }
+  const neu = f.staffeln.filter((s) => s.ab !== ab).concat([{ ab, betrag: c }]).sort((p, q) => p.ab.localeCompare(q.ab));
+  const betroffen = daten.eintraege.filter((e) => e.fix === f.id && e.datum.slice(0, 7) >= ab && e.betrag !== staffelBetrag(neu, e.datum.slice(0, 7)));
+  if (betroffen.length && !confirm(`${betroffen.length} schon eingetragene feste Buchungen ab ${monatsname(ab)} werden auf den neuen Betrag geändert. Von Hand geänderte Einträge bleiben unberührt. Einverstanden?`)) return;
+  betroffen.forEach((e) => { e.betrag = staffelBetrag(neu, e.datum.slice(0, 7)); });
+  f.staffeln = neu;
+  fixForm.neuBetrag = '';
+  if (speichern()) { render(); meldung('Neuer Betrag gilt ab ' + monatsname(ab) + ' ✓'); }
+}
+function fixBeenden() {
+  const f = fixSuchen(fixForm.id);
+  if (!f) return;
+  const ende = fixForm.ende;
+  if (ende < f.staffeln[0].ab) { meldung('Das Ende kann nicht vor dem Beginn (' + monatsname(f.staffeln[0].ab) + ') liegen.', true); return; }
+  const spaeter = daten.eintraege.filter((e) => e.fix === f.id && e.datum.slice(0, 7) > ende);
+  const frage = `Die letzte Buchung ist im ${monatsname(ende)}. Danach wird nichts mehr eingetragen.` +
+    (spaeter.length ? ` ${spaeter.length} schon eingetragene feste Buchung(en) nach diesem Monat werden entfernt.` : '') + ' Einverstanden?';
+  if (!confirm(frage)) return;
+  if (spaeter.length) daten.eintraege = daten.eintraege.filter((e) => !(e.fix === f.id && e.datum.slice(0, 7) > ende));
+  f.ende = ende;
+  if (speichern()) { render(true); meldung('Posten beendet ✓'); }
+}
+function fixFortsetzen() {
+  const f = fixSuchen(fixForm.id);
+  if (!f) return;
+  const offen = (f.ende ? fixOffeneMonate({ ...f, ende: null }).length : 0);
+  if (offen > 1 && !confirm(`Es werden jetzt ${offen} fehlende Buchungen bis heute eingetragen. Einverstanden?`)) return;
+  f.ende = null;
+  const n = fixBuchen();
+  if (speichern()) { render(true); meldung('Posten läuft wieder ✓' + (n ? ' ' + fixMeldung(n) : ''), false, 7); }
+}
+function fixLoeschen() {
+  const f = fixSuchen(fixForm.id);
+  if (!f || !confirm(`Den festen Posten „${f.name}“ wirklich löschen? Bereits eingetragene Buchungen bleiben im Haushaltsbuch.`)) return;
+  daten.fix = daten.fix.filter((x) => x.id !== f.id);
+  if (speichern()) { ansicht = 'fix'; render(true); meldung('Fester Posten gelöscht.'); }
+}
+
+const FIX_FELDER = { f_name: 'name', f_betrag: 'betrag', f_tag: 'tag', f_neu: 'neuBetrag' };
 document.addEventListener('input', (ev) => {
   const id = ev.target.id;
   if (id === 'betrag' || id === 'datum' || id === 'notiz') form[id] = ev.target.value;
+  else if (FIX_FELDER[id]) fixForm[FIX_FELDER[id]] = ev.target.value;
 });
 
 document.addEventListener('change', async (ev) => {
@@ -483,6 +762,11 @@ document.addEventListener('change', async (ev) => {
     const leiste = document.querySelectorAll('#inhalt .warn');
     leiste.forEach((x) => x.remove());
     document.getElementById('inhalt').querySelector('.info').insertAdjacentHTML('afterend', warnHTML(monat));
+  } else if (t.dataset && t.dataset.fm) {
+    const teile = fixForm[t.dataset.fm].split('-');
+    if (t.dataset.t === 'm') teile[1] = t.value; else teile[0] = t.value;
+    fixForm[t.dataset.fm] = teile.join('-');
+    render();
   } else if (t.id === 'datei') {
     const f = t.files && t.files[0];
     if (!f) return;
@@ -499,6 +783,13 @@ document.addEventListener('change', async (ev) => {
 });
 
 /* ---------- Start ---------- */
+function festeBuchen() {
+  const n = fixBuchen();
+  if (n && speichern()) { render(); meldung(fixMeldung(n), false, 7); }
+}
+if (localStorage.getItem(SCHLUESSEL) === null && localStorage.getItem(SCHLUESSEL_ALT) !== null) speichern();
 render();
+festeBuchen();
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') festeBuchen(); });
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

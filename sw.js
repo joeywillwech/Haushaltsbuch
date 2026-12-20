@@ -1,6 +1,6 @@
 // Merkt sich die App-Dateien, damit alles ohne Internet läuft.
 // WICHTIG: Bei jeder Änderung an Dateien in app/ die Zahl bei VERSION erhöhen.
-const VERSION = 'haushaltsbuch-v4';
+const VERSION = 'haushaltsbuch-v5';
 const DATEIEN = [
   './',
   './index.html',
