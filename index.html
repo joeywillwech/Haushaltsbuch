@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1b6b3a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Haushaltsbuch">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<title>Mein Haushaltsbuch</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><h1 id="titel">Mein Haushaltsbuch</h1></header>
+<main id="inhalt"><p>Einen Moment bitte …</p></main>
+<div id="hinweis" role="status" aria-live="polite"></div>
+<nav id="leiste" aria-label="Hauptmenü">
+  <button data-a="nav" data-w="eintrag"><span class="sym">✏️</span>Eintrag</button>
+  <button data-a="nav" data-w="monat"><span class="sym">📅</span>Monat</button>
+  <button data-a="nav" data-w="verlauf"><span class="sym">📈</span>Verlauf</button>
+  <button data-a="nav" data-w="budget"><span class="sym">🎯</span>Budget</button>
+  <button data-a="nav" data-w="mehr"><span class="sym">⚙️</span>Mehr</button>
+</nav>
+<noscript><p style="padding:20px;font-size:20px">Bitte JavaScript einschalten, sonst läuft das Haushaltsbuch nicht.</p></noscript>
+<script src="app.js"></script>
+</body>
+</html>
